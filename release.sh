@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Сборка релиза: проверки, манифест контрольных сумм, архив.
 #
-#   ./release.sh            # проверить, пересобрать SHA256SUMS и собрать архив
-#   ./release.sh --check    # только проверить существующий SHA256SUMS (используется в CI)
-#   ./release.sh --sign     # дополнительно подписать манифест GPG-ключом
+#   bash release.sh            # проверить, пересобрать SHA256SUMS и собрать архив
+#   bash release.sh --check    # только проверить существующий SHA256SUMS (используется в CI)
+#   bash release.sh --sign     # дополнительно подписать манифест GPG-ключом
 set -euo pipefail
 shopt -s inherit_errexit 2>/dev/null || true
 
@@ -41,6 +41,13 @@ RELEASE_FILES=(
     PUBLISHING.ru.md
     PUBLISHING.en.md
     docs/README.md
+    docs/CONFIGURATION.md
+    docs/INSTALL.md
+    docs/INSTALLER.md
+    docs/MIGRATION.md
+    docs/SECURITY.md
+    docs/TROUBLESHOOTING.md
+    docs/USAGE.md
     docs/ru/INSTALL.md
     docs/ru/INSTALLER.md
     docs/ru/USAGE.md
@@ -59,6 +66,7 @@ RELEASE_FILES=(
     tests/README.ru.md
     tests/README.en.md
     tests/run_tests.sh
+    tests/audit_regressions.sh
     .github/workflows/tests.yml
 )
 
@@ -66,10 +74,10 @@ info() { printf '[INFO] %s\n' "$*"; }
 die() { printf '[ERR] %s\n' "$*" >&2; exit 1; }
 
 check_manifest() {
-    [[ -f "$MANIFEST" ]] || die "$MANIFEST отсутствует — запустите ./release.sh без --check"
+    [[ -f "$MANIFEST" ]] || die "$MANIFEST отсутствует — запустите bash release.sh без --check"
     info "Проверка контрольных сумм ($(wc -l < "$MANIFEST") файлов)"
     if ! sha256sum -c --quiet "$MANIFEST"; then
-        die "Контрольные суммы не совпадают. Пересоберите манифест: ./release.sh"
+        die "Контрольные суммы не совпадают. Пересоберите манифест: bash release.sh"
     fi
     info "Контрольные суммы в порядке"
 }
@@ -102,52 +110,61 @@ rebuild_manifest() {
 }
 
 normalize_modes() {
-    # Права в архиве не должны зависеть от того, как файлы получены (git без exec-bit,
-    # распаковка zip, копирование). Скрипты всегда 0755, остальное 0644.
-    local f
-    for f in "${RELEASE_FILES[@]}"; do
-        [[ -f "$f" ]] || continue
+    # Нормализуем копии в staging-каталоге, не меняя executable-bit в рабочем
+    # checkout. В архиве все *.sh получают 0755, остальные файлы — 0644.
+    local stage=$1 f
+    for f in "${RELEASE_FILES[@]}" "$MANIFEST"; do
         case "$f" in
-            *.sh) chmod 0755 "$f" ;;
-            *) chmod 0644 "$f" ;;
+            *.sh) chmod 0755 "$stage/$f" ;;
+            *) chmod 0644 "$stage/$f" ;;
         esac
     done
 }
 
 build_archive() {
-    local version archive
+    local version archive zipfile stage f
     version=$(tr -d '\r\n' < VERSION)
     archive="rkn-watcher-${version}.tar.gz"
+    zipfile="rkn-watcher-${version}.zip"
     local files=()
-    local f
     for f in "${RELEASE_FILES[@]}"; do
         files+=("$f")
     done
     files+=("$MANIFEST")
-    normalize_modes
-    # --owner/--group 0: в архиве не должно быть локальных uid/gid
-    tar --owner=0 --group=0 --numeric-owner -czf "$archive" "${files[@]}"
+
+    stage=$(mktemp -d "${TMPDIR:-/tmp}/rkn-watcher-release.XXXXXX") || die "Не удалось создать staging для архива"
+    for f in "${files[@]}"; do
+        mkdir -p "$stage/$(dirname "$f")"
+        cp -- "$f" "$stage/$f"
+    done
+    normalize_modes "$stage"
+
+    # --owner/--group 0: в архиве не должно быть локальных uid/gid.
+    if ! tar --owner=0 --group=0 --numeric-owner -czf "$archive" -C "$stage" "${files[@]}"; then
+        rm -rf -- "$stage"
+        die "Не удалось собрать архив $archive"
+    fi
     info "Архив: $archive ($(du -h "$archive" | cut -f1))"
 
     # zip для GitHub Release: собирается тем же списком через python (не нужен пакет zip)
-    local zipfile="rkn-watcher-${version}.zip"
     rm -f "$zipfile"
-    python3 - "$zipfile" "${files[@]}" <<'PY'
+    if ! python3 - "$stage" "$zipfile" "${files[@]}" <<'PY'
 import sys
 import zipfile
 from pathlib import Path
 
-archive = sys.argv[1]
+root = Path(sys.argv[1])
+archive = sys.argv[2]
 with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as zf:
-    for name in sys.argv[2:]:
-        path = Path(name)
-        if path.is_dir():
-            for f in sorted(path.rglob('*')):
-                if f.is_file():
-                    zf.write(f, f.as_posix())
-        elif path.exists():
-            zf.write(path, path.as_posix())
+    for name in sys.argv[3:]:
+        path = root / name
+        zf.write(path, name)
 PY
+    then
+        rm -rf -- "$stage"
+        die "Не удалось собрать архив $zipfile"
+    fi
+    rm -rf -- "$stage"
     if [[ -f "$zipfile" ]]; then
         info "Архив: $zipfile ($(du -h "$zipfile" | cut -f1))"
     fi
@@ -176,7 +193,6 @@ main() {
             ;;
         *)
             check_version_consistency
-            normalize_modes
             rebuild_manifest
             check_manifest
             build_archive

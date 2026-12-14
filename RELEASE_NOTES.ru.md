@@ -1,4 +1,30 @@
-# Примечания к релизу — RKN Watcher v3.2.1
+# Примечания к релизу — RKN Watcher v3.2.2
+
+**Дата:** 2026-12-14
+
+## Исправления
+
+- Загрузка TSPUBLOCK/GOVIPS следует HTTP-редиректам, пишет ответ во временный файл и сохраняет last-good cache при сетевой ошибке, пустом/неуспешном ответе.
+- Sanity-check размера выполняется до `ipset swap`; отказ не активирует подозрительно уменьшенный или выросший список.
+- `PORT_POLICY=strict` направляет весь новый входящий трафик через защитную цепь: разрешены только TCP/UDP-порты из `FILTER_PORTS`; остальное блокируется после deny/GeoIP-стадий.
+- GeoIP и explicit deny-порты применяются к TCP и UDP. Country ranges загружаются отдельно для IPv4 и IPv6.
+- IPv6 ruleset объявляет все используемые stage chains; штатный и аварийный uninstall удаляют IPv6 hook, цепочки и управляемые ipset.
+- Snapshot создаётся в staging-каталоге; ошибки `iptables-save`, `ip6tables-save` или `ipset save` не продвигают `LAST` и не публикуют неполный снимок. Обычные `apply`/`update` прекращаются до изменения правил.
+- `apply --dry-run` теперь не меняет firewall/ipset и не сохраняет snapshot; preview показывает GeoIP `iptables-restore` payload, но не RST-правила TSPUBLOCK/GOVIPS.
+- `NETFILTER_BACKEND` согласованно выбирает IPv4/IPv6 command и restore-бинарники внутри `geoip_apply.py`.
+- При `install`/upgrade ошибка безопасного повторного применения после сбоя update возвращается вызывающему коду вместо молчаливого успеха.
+
+## Совместимость и эксплуатация
+
+Формат конфигурации не меняется. Если включён `PORT_POLICY=strict`, проверьте `FILTER_PORTS`, SSH и порт управления до применения; держите доступ к консоли/out-of-band. В v3.2.2 strict-политика действительно закрывает весь неуказанный новый трафик.
+
+## Проверки
+
+`bash tests/run_tests.sh`; `bash release.sh --check`; синтаксис shell/Python и SHA256-манифест проверяются CI.
+
+---
+
+# Предыдущий релиз — RKN Watcher v3.2.1
 
 ## Основное
 
@@ -82,7 +108,7 @@ sudo rkn-watcher apply --dry-run           # что будет применен�
 - 24 mock-теста, включая новые регрессии: IPv6 в allow/deny и `ip6tables`, отказ на
   некорректный адрес, выбор и валидация бэкенда, ротация снапшотов;
 - `bash -n`, `shellcheck -S warning` (0 предупреждений), `pyflakes`, `py_compile`;
-- `./release.sh --check` — манифест из 47 файлов сходится;
+- `bash release.sh --check` — манифест из 47 файлов сходится;
 - прогон на стенде без root: `install` → `update` → `apply` (`auto` и `legacy`) →
   `snapshots` → `doctor`.
 

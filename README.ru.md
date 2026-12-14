@@ -1,7 +1,7 @@
 <img width="1534" height="1025" alt="image" src="https://github.com/user-attachments/assets/31818e6c-e7f1-4748-aad7-9d69f55429d9" />
 
 
-# RKN Watcher v3.2.1
+# RKN Watcher v3.2.2
 
 RKN Watcher — набор скриптов для Linux-серверов Debian/Ubuntu, который:
 
@@ -11,7 +11,15 @@ RKN Watcher — набор скриптов для Linux-серверов Debian
 - выполняет атомарное обновление списков без потери рабочего набора при сетевой ошибке;
 - использует `systemd timer` вместо связки `cron + daemon polling`.
 
-## Главное в версии v3.2.1
+## Главное в версии v3.2.2
+
+- загрузка TSPUBLOCK/GOVIPS идёт с переходом по редиректам через временный файл; при сбое остаётся last-good cache;
+- sanity-check выполняется до `ipset swap`, поэтому отклонённый список не заменяет активный;
+- `PORT_POLICY=strict` (при `FILTER_PORTS` не равном `all`) направляет весь новый входящий трафик в защитную цепь; разрешает только перечисленные TCP/UDP-порты. Проверьте SSH/management-порт до применения;
+- country GeoIP загружается отдельно для IPv4/IPv6; stage chains объявляются и очищаются при uninstall;
+- snapshot публикуется только после успешного сохранения правил и ipset.
+
+## Главное в версии v3.2.1 (предыдущий релиз)
 
 - **модульная структура**: вместо монолита на 2050 строк — `lib/*.sh`, точка входа 16 строк;
 - **IPv6 для allow/deny-списков**: адреса разделяются по семействам и применяются
@@ -101,7 +109,7 @@ sudo ./installer.sh status
 sudo ./rkn-watcher.sh install
 sudo ./rkn-watcher.sh update
 sudo ./rkn-watcher.sh apply
-sudo ./rkn-watcher.sh apply --dry-run      # показать правила без применения
+sudo ./rkn-watcher.sh apply --dry-run      # preview GeoIP-правил без изменений; TSPUBLOCK/GOVIPS не выводятся
 sudo ./rkn-watcher.sh status               # --json для машинного вывода
 sudo ./rkn-watcher.sh doctor               # диагностика окружения и правил
 sudo ./rkn-watcher.sh metrics              # метрики Prometheus

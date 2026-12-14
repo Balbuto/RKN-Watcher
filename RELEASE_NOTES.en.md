@@ -1,4 +1,30 @@
-# Release Notes — RKN Watcher v3.2.1
+# Release Notes — RKN Watcher v3.2.2
+
+**Date:** 2026-12-14
+
+## Fixes
+
+- TSPUBLOCK/GOVIPS downloads follow HTTP redirects, write to a temporary file, and preserve the last-good cache on network errors or empty/unsuccessful responses.
+- List-size sanity checks run before `ipset swap`; a rejected shrink/growth never becomes active.
+- `PORT_POLICY=strict` routes every new inbound packet through the protection chain: only configured TCP/UDP ports pass; the rest is dropped after deny/GeoIP stages.
+- GeoIP and explicit deny-port rules cover TCP and UDP. Country ranges are downloaded separately for IPv4 and IPv6.
+- The IPv6 ruleset declares all referenced stage chains; normal and emergency uninstall remove the IPv6 hook, chains, and managed ipsets.
+- Snapshots are staged; failures from `iptables-save`, `ip6tables-save`, or `ipset save` do not publish a partial snapshot or advance `LAST`. Normal `apply`/`update` stops before changing rules.
+- `apply --dry-run` no longer changes the firewall/ipsets or saves a snapshot; its preview shows GeoIP `iptables-restore` payload, not the TSPUBLOCK/GOVIPS RST-chain rules.
+- `NETFILTER_BACKEND` now selects matching IPv4/IPv6 command and restore binaries consistently inside `geoip_apply.py`.
+- `install`/upgrade now propagates a failed safe re-apply after an update error instead of reporting success.
+
+## Compatibility and operations
+
+The configuration format is unchanged. If `PORT_POLICY=strict` is enabled, verify `FILTER_PORTS`, SSH, and the management port before applying; keep console/out-of-band access. In v3.2.2 strict mode enforces the documented default-deny behavior for all unlisted new inbound traffic.
+
+## Verification
+
+`bash tests/run_tests.sh`; `bash release.sh --check`; shell/Python syntax and the SHA256 manifest are also checked in CI.
+
+---
+
+# Previous release — RKN Watcher v3.2.1
 
 ## Overview
 
@@ -82,7 +108,7 @@ sudo rkn-watcher apply --dry-run           # what will be applied
 - 24 mock tests including new regressions: IPv6 in allow/deny and `ip6tables`, malformed
   address rejection, backend selection/validation, snapshot rotation;
 - `bash -n`, `shellcheck -S warning` (0 warnings), `pyflakes`, `py_compile`;
-- `./release.sh --check` — 47-file manifest verified;
+- `bash release.sh --check` — 47-file manifest verified;
 - rootless stand run: `install` → `update` → `apply` (`auto` and `legacy`) →
   `snapshots` → `doctor`.
 

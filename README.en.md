@@ -1,7 +1,7 @@
 <img width="1536" height="1024" alt="image" src="https://github.com/user-attachments/assets/24fe2731-5dda-4342-9578-bd9e6f4331dd" />
 
 
-# RKN Watcher v3.2.1
+# RKN Watcher v3.2.2
 
 RKN Watcher is a set of scripts for Debian/Ubuntu Linux servers that:
 
@@ -20,7 +20,15 @@ RKN Watcher is a set of scripts for Debian/Ubuntu Linux servers that:
 - validates the checksum manifest in GitHub Actions and documents checksum verification before publishing;
 - expands mock coverage for concurrent configuration edits, boolean normalization, and IPv6 rejection.
 
-## Key changes in v3.2.1
+## Key changes in v3.2.2
+
+- TSPUBLOCK/GOVIPS downloads follow redirects into a temporary file; failed requests preserve the last-good cache.
+- Sanity checks run before `ipset swap`, so a rejected list cannot replace the active set.
+- `PORT_POLICY=strict` (when `FILTER_PORTS` is not `all`) routes all new inbound traffic through the protection chain and allows only listed TCP/UDP ports. Verify the SSH/management port before applying.
+- Country GeoIP loads separate IPv4/IPv6 data; IPv6 stage chains are declared and removed on uninstall.
+- Snapshots are published only after successful firewall and ipset saves.
+
+## Key changes in v3.2.1 (previous release)
 
 - modular layout: `lib/*.sh` instead of a 2050-line monolith;
 - IPv6 support for allow/deny lists (`*6` sets, `RKN_GEOIP_HOOK6` chain in `ip6tables`);
@@ -88,7 +96,14 @@ sudo ./installer.sh status
 sudo ./rkn-watcher.sh install
 sudo ./rkn-watcher.sh update
 sudo ./rkn-watcher.sh apply
-sudo ./rkn-watcher.sh status
+sudo ./rkn-watcher.sh apply --dry-run  # GeoIP preview only; no changes, list RST rules omitted
+sudo ./rkn-watcher.sh status           # add --json for machine-readable output
+sudo ./rkn-watcher.sh doctor           # environment and rule diagnostics
+sudo ./rkn-watcher.sh metrics          # Prometheus metrics
+sudo ./rkn-watcher.sh allow-my-ip      # allow the current SSH IP
+sudo ./rkn-watcher.sh snapshot         # create a rules snapshot
+sudo ./rkn-watcher.sh snapshots        # list snapshots
+sudo ./rkn-watcher.sh rollback         # restore the latest snapshot
 sudo ./rkn-watcher.sh uninstall
 ```
 

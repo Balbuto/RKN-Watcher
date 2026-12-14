@@ -48,7 +48,7 @@ COUNTRY_SET6 = "GEOIP_COUNTRIES_ALLOW6"
 # IPv6-стадии живут в отдельной цепочке ip6tables с тем же именем хука
 HOOK_CHAIN6 = "RKN_GEOIP_HOOK6"
 MANAGED_CHAINS = (HOOK_CHAIN, DENY_CHAIN, ACTION_CHAIN, PROTECT_CHAIN)
-MANAGED_CHAINS6 = (HOOK_CHAIN6,)
+MANAGED_CHAINS6 = (HOOK_CHAIN6, DENY_CHAIN, ACTION_CHAIN, PROTECT_CHAIN)
 
 IPTABLES_WAIT = "5"
 MULTIPORT_CHUNK = 15
@@ -83,8 +83,15 @@ class ConfigError(Exception):
 
 
 def run(cmd, check=True, capture=False, input_data=None, atomic=False):
-    if cmd and cmd[0] in {"iptables", "iptables-restore"} and not atomic:
-        cmd = [cmd[0], "-w", IPTABLES_WAIT, *cmd[1:]]
+    if cmd and cmd[0] in {"iptables", "iptables-restore", "ip6tables", "ip6tables-restore"}:
+        binary = cmd[0]
+        restore = binary.endswith("-restore")
+        family = binary[:-len("-restore")] if restore else binary
+        command_tool, restore_tool = netfilter_tools(family)
+        selected_tool = restore_tool if restore else command_tool
+        cmd = [selected_tool, *cmd[1:]]
+        if not atomic:
+            cmd = [cmd[0], "-w", IPTABLES_WAIT, *cmd[1:]]
     result = subprocess.run(
         cmd,
         input=input_data,
@@ -301,28 +308,34 @@ def parse_port_policy(raw_value: str) -> str:
     return aliases[policy]
 
 
-def fetch_country_entries(country_code: str):
+def fetch_country_entries(country_code: str, version: int = 4):
+    if version not in (4, 6):
+        raise ConfigError(f"country {country_code}: неподдерживаемая версия IP {version}")
     os.makedirs(CACHE_DIR, exist_ok=True)
-    cache_path = os.path.join(CACHE_DIR, f"{country_code.lower()}.zone")
+    suffix = "" if version == 4 else "-ipv6"
+    cache_path = os.path.join(CACHE_DIR, f"{country_code.lower()}{suffix}.zone")
     now = time.time()
     content = None
     if os.path.exists(cache_path) and now - os.path.getmtime(cache_path) < COUNTRY_CACHE_TTL:
         with open(cache_path, "r", encoding="utf-8") as fh:
             content = fh.read()
     else:
-        url = f"https://www.ipdeny.com/ipblocks/data/aggregated/{country_code.lower()}-aggregated.zone"
+        if version == 4:
+            url = f"https://www.ipdeny.com/ipblocks/data/aggregated/{country_code.lower()}-aggregated.zone"
+        else:
+            url = f"https://www.ipdeny.com/ipv6/ipaddresses/aggregated/{country_code.lower()}-aggregated.zone"
         try:
             with urllib.request.urlopen(url, timeout=30) as response:
                 content = response.read().decode("utf-8")
             with open(cache_path, "w", encoding="utf-8") as fh:
                 fh.write(content)
         except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError) as exc:
-            logging.warning("country %s: download failed (%s), trying cache", country_code, exc)
+            logging.warning("country %s IPv%s: download failed (%s), trying cache", country_code, version, exc)
             if os.path.exists(cache_path):
                 with open(cache_path, "r", encoding="utf-8") as fh:
                     content = fh.read()
             else:
-                raise ConfigError(f"country {country_code}: источник недоступен и кэша нет") from exc
+                raise ConfigError(f"country {country_code} IPv{version}: источник недоступен и кэша нет") from exc
     entries = set()
     for raw_line in content.splitlines():
         line = raw_line.strip()
@@ -332,24 +345,26 @@ def fetch_country_entries(country_code: str):
             network = ipaddress.ip_network(line, strict=False)
         except ValueError:
             continue
-        if network.version == 4:
+        if network.version == version:
             entries.add(str(network))
-    if not entries:
+    # IPdeny may legitimately have no IPv6 allocation for a country. An empty
+    # IPv6 allow-set is then fail-closed by the GeoIP chain; IPv4 stays required.
+    if version == 4 and not entries:
         raise ConfigError(f"country {country_code}: в источнике нет IPv4-сетей")
     return sorted(entries)
 
 
-def build_country_set(country_codes):
+def build_country_set(country_codes, version: int = 4):
     entries = set()
     failed = []
     for code in country_codes:
         try:
-            entries.update(fetch_country_entries(code))
+            entries.update(fetch_country_entries(code, version=version))
         except ConfigError as exc:
             failed.append(str(exc))
     if failed:
         # Отсутствие страны в наборе = её трафик будет заблокирован, поэтому
-        # это ошибка, а не предупреждение, если allow-list вообще используется.
+        # загрузка должна завершиться ошибкой, а не применить частичный allow-set.
         raise ConfigError("; ".join(failed))
     return sorted(entries)
 
@@ -382,32 +397,35 @@ def build_hook_rules(geoip_enabled, deny_ips, deny_ports, whitelist_ips, whiteli
     """Собирает правила стадий независимо друг от друга.
 
     * deny (IP и порты) работает всегда и не зависит от FILTER_PORTS;
-    * GeoIP применяется к портам FILTER_PORTS (geoip_only) либо ко всем (all);
-    * strict дополнительно закрывает всё, что не перечислено в FILTER_PORTS.
+    * GeoIP применяется к TCP/UDP-портам FILTER_PORTS (geoip_only) либо ко всем (all);
+    * strict пропускает только TCP/UDP-порты из FILTER_PORTS, остальной новый входящий трафик блокируется.
     """
     hook = []
     deny = []
     geoip = []
     protect = []
 
+    # Каждое базовое условие — отдельное правило в hook chain.
     # Уже установленные соединения и локальный трафик не трогаем никогда.
-    hook += ["-i", "lo", "-j", "RETURN"]
-    hook += ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"]
+    hook.append(["-i", "lo", "-j", "RETURN"])
+    hook.append(["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"])
 
     if deny_ips:
         deny.append(["-m", "set", "--match-set", deny_set, "src", "-j", "DROP"])
-    for chunk in chunked(deny_ports):
-        deny.append(["-p", "tcp", "-m", "multiport", "--dports",
-                     ",".join(str(p) for p in chunk), "-j", "DROP"])
+    for proto in ("tcp", "udp"):
+        for chunk in chunked(deny_ports):
+            deny.append(["-p", proto, "-m", "multiport", "--dports",
+                         ",".join(str(p) for p in chunk), "-j", "DROP"])
     if deny:
         deny.append(["-j", "RETURN"])
 
     if geoip_enabled:
         if whitelist_ips:
             geoip.append(["-m", "set", "--match-set", allow_set, "src", "-j", "RETURN"])
-        for chunk in chunked(whitelist_ports):
-            geoip.append(["-p", "tcp", "-m", "multiport", "--dports",
-                          ",".join(str(p) for p in chunk), "-j", "RETURN"])
+        for proto in ("tcp", "udp"):
+            for chunk in chunked(whitelist_ports):
+                geoip.append(["-p", proto, "-m", "multiport", "--dports",
+                              ",".join(str(p) for p in chunk), "-j", "RETURN"])
         if countries:
             geoip.append(["-m", "set", "--match-set", country_set, "src", "-j", "RETURN"])
             geoip.append(["-j", "DROP"])
@@ -426,16 +444,17 @@ def build_hook_rules(geoip_enabled, deny_ips, deny_ports, whitelist_ips, whiteli
         if filter_ports == "all":
             jumps.append(["-m", "comment", "--comment", "rkn-watcher-geoip", "-j", ACTION_CHAIN])
         else:
-            for jump in chunked_jumps(filter_ports, ACTION_CHAIN):
-                jumps.append(["-m", "comment", "--comment", "rkn-watcher-geoip"] + jump)
+            for proto in ("tcp", "udp"):
+                for jump in chunked_jumps(filter_ports, ACTION_CHAIN, proto=proto):
+                    jumps.append(["-m", "comment", "--comment", "rkn-watcher-geoip"] + jump)
         stages.append((ACTION_CHAIN, geoip))
 
     if port_policy == "strict" and filter_ports != "all":
         protect += _port_jumps(filter_ports, "RETURN") + _port_jumps(filter_ports, "RETURN", proto="udp")
         protect.append(["-j", "DROP"])
-        for port in filter_ports:
-            jumps.append(["-m", "comment", "--comment", "rkn-watcher-strict",
-                          "-p", "tcp", "--dport", str(port), "-j", PROTECT_CHAIN])
+        # The final guard must see every new inbound packet, not only the ports
+        # that it is meant to allow. Earlier deny/GeoIP stages have first refusal.
+        jumps.append(["-m", "comment", "--comment", "rkn-watcher-strict", "-j", PROTECT_CHAIN])
         stages.append((PROTECT_CHAIN, protect))
 
     return hook, stages, jumps
@@ -451,8 +470,8 @@ def render_ruleset(hook_rules, stages, jumps, chains):
     for chain in chains:
         lines.append(f"-F {chain}")
     hook_chain = chains[0]
-    if hook_rules:
-        lines.append(f"-A {hook_chain} " + " ".join(hook_rules))
+    for rule in hook_rules:
+        lines.append(f"-A {hook_chain} " + " ".join(rule))
     for jump in jumps:
         lines.append(f"-A {hook_chain} " + " ".join(jump))
     for chain, rules in stages:
@@ -472,15 +491,10 @@ def apply_ruleset(hook_rules, stages, jumps, dry_run=False):
         print("COMMIT")
         return body
 
-    backend = backend_args()
-    restore_name = f"iptables-{backend[0]}-restore" if backend else "iptables-restore"
-    if backend and not shutil.which(restore_name):
-        logging.warning("NETFILTER_BACKEND=%s, но %s не найден: используется iptables-restore",
-                        backend[0], restore_name)
-        restore_name = "iptables-restore"
+    _, restore_name = netfilter_tools("iptables")
     restore = shutil.which(restore_name)
     if not restore:
-        raise RuntimeError("не найден iptables-restore")
+        raise RuntimeError(f"не найден {restore_name}")
     result = subprocess.run([restore, "-w", IPTABLES_WAIT], input=body, text=True,
                             capture_output=True, check=False)
     if result.returncode != 0:
@@ -507,10 +521,29 @@ def backend_args():
     return [mode]
 
 
+def netfilter_tools(family):
+    """Return a matched command/restore pair for the selected backend, or defaults."""
+    if family not in {"iptables", "ip6tables"}:
+        raise ValueError(f"unsupported netfilter family: {family}")
+    backend = backend_args()
+    if backend:
+        mode = backend[0]
+        command_tool = f"{family}-{mode}"
+        restore_tool = f"{family}-{mode}-restore"
+        if shutil.which(command_tool) and shutil.which(restore_tool):
+            return command_tool, restore_tool
+        missing = [name for name in (command_tool, restore_tool) if not shutil.which(name)]
+        logging.warning("NETFILTER_BACKEND=%s, but %s missing; using default %s tools",
+                        mode, ", ".join(missing), family)
+    return family, f"{family}-restore"
+
+
 def apply_ruleset6(hook_rules, stages, jumps, dry_run=False):
     """IPv6: та же логика, но в ip6tables и в отдельной цепочке RKN_GEOIP_HOOK6."""
-    if not shutil.which("ip6tables-restore"):
-        logging.warning("ip6tables-restore не найден: IPv6-фильтрация пропущена")
+    _, restore_name = netfilter_tools("ip6tables")
+    restore = shutil.which(restore_name)
+    if not restore:
+        logging.warning("%s не найден: IPv6-фильтрация пропущена", restore_name)
         return ""
 
     body = render_ruleset(hook_rules, stages, jumps, MANAGED_CHAINS6)
@@ -522,13 +555,7 @@ def apply_ruleset6(hook_rules, stages, jumps, dry_run=False):
         print("COMMIT")
         return body
 
-    backend = backend_args()
-    restore_name = f"ip6tables-{backend[0]}-restore" if backend else "ip6tables-restore"
-    if backend and not shutil.which(restore_name):
-        logging.warning("NETFILTER_BACKEND=%s, но %s не найден: используется ip6tables-restore",
-                        backend[0], restore_name)
-        restore_name = "ip6tables-restore"
-    result = subprocess.run([restore_name, "-w", IPTABLES_WAIT], input=body, text=True,
+    result = subprocess.run([restore, "-w", IPTABLES_WAIT], input=body, text=True,
                             capture_output=True, check=False)
     if result.returncode != 0:
         raise RuntimeError(f"ip6tables-restore failed ({result.returncode}): {result.stderr.strip()}")
@@ -572,12 +599,20 @@ def apply_geoip(dry_run=False, force=False):
         )
         logging.warning(warning)
         print(warning, file=sys.stderr)
+    if port_policy == "strict" and filter_ports != "all":
+        warning = (
+            "ВНИМАНИЕ: PORT_POLICY=strict блокирует весь новый входящий трафик, кроме "
+            "TCP/UDP-портов из FILTER_PORTS. Проверьте SSH/порт управления и сохраните "
+            "доступ к консоли или out-of-band перед применением."
+        )
+        logging.warning(warning)
+        print(warning, file=sys.stderr)
 
-    country_entries = build_country_set(countries) if (enabled and countries) else []
-    country_entries6 = [e for e in country_entries if ":" in e]
-    country_entries4 = [e for e in country_entries if ":" not in e]
-
-    has_ip6 = bool(shutil.which("ip6tables") and shutil.which("ip6tables-restore"))
+    ip6_command, ip6_restore = netfilter_tools("ip6tables")
+    has_ip6 = bool(shutil.which(ip6_command) and shutil.which(ip6_restore))
+    country_entries4 = build_country_set(countries, version=4) if (enabled and countries) else []
+    country_entries6 = build_country_set(countries, version=6) \
+        if (enabled and countries and has_ip6) else []
 
     if not dry_run:
         replace_set(ALLOW_IP_SET, whitelist_ips, set_type="hash:net", maxelem=65536,
@@ -607,7 +642,7 @@ def apply_geoip(dry_run=False, force=False):
 
     # IPv6-стадии нужны всегда, когда есть чем управлять: allow/deny для v6,
     # страновой фильтр для v6 или strict-политика на портах
-    if has_ip6 and (whitelist_ips6 or blacklist_ips6 or (enabled and country_entries6)
+    if has_ip6 and (whitelist_ips6 or blacklist_ips6 or (enabled and countries)
                     or port_policy == "strict"):
         hook6, stages6, jumps6 = build_hook_rules(
             enabled, blacklist_ips6, blacklist_ports, whitelist_ips6, whitelist_ports,
@@ -637,12 +672,13 @@ def status():
         result = run(["iptables", "-L", chain, "-v", "-n"], check=False, capture=True)
         print(f"=== {chain} ===")
         print(result.stdout if result.returncode == 0 else "chain absent")
-    if shutil.which("ip6tables"):
-        result = subprocess.run(["ip6tables", "-w", IPTABLES_WAIT, "-L", HOOK_CHAIN6, "-v", "-n"],
-                                text=True, capture_output=True, check=False)
-        print(f"=== {HOOK_CHAIN6} ===")
-        print(result.stdout if result.returncode == 0 else "chain absent")
-    for set_name in (ALLOW_IP_SET, DENY_IP_SET, COUNTRY_SET, HOOK_CHAIN6,
+    ip6_command, _ = netfilter_tools("ip6tables")
+    if shutil.which(ip6_command):
+        for chain in MANAGED_CHAINS6:
+            result = run(["ip6tables", "-L", chain, "-v", "-n"], check=False, capture=True)
+            print(f"=== {chain} ===")
+            print(result.stdout if result.returncode == 0 else "chain absent")
+    for set_name in (ALLOW_IP_SET, DENY_IP_SET, COUNTRY_SET,
                      ALLOW_IP_SET6, DENY_IP_SET6, COUNTRY_SET6):
         result = run(["ipset", "list", set_name], check=False, capture=True)
         print(f"=== {set_name} ===")

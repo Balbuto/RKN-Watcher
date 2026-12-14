@@ -1,5 +1,16 @@
 # Changelog
 
+## v3.2.2 — 2026-12-14
+
+- List downloads follow redirects and preserve the last-good cache on failure; sanity gates run before `ipset swap`.
+- `PORT_POLICY=strict` blocks unlisted new inbound traffic; GeoIP and deny ports cover TCP/UDP.
+- Added IPv6 country ranges, stage-chain declaration/cleanup, and strict snapshot error handling.
+- `apply --dry-run` no longer changes firewall/ipsets or saves a snapshot; it shows the GeoIP preview (not TSPUBLOCK/GOVIPS RST rules).
+- Fixed rendering of base loopback/ESTABLISHED rules: each condition is now a separate IPv4/IPv6 hook rule.
+- `NETFILTER_BACKEND` is now applied consistently to command and restore binaries for IPv4 and IPv6 GeoIP.
+- `install`/upgrade no longer swallows a failed safe re-apply after a list-update error.
+- Regression tests cover these cases.
+
 ## v3.2.1 — 2026-11-21
 
 Closes every audit recommendation except source-signature verification (outside our control).
@@ -67,7 +78,7 @@ Closes every audit recommendation except source-signature verification (outside 
 
 New regressions: IPv6 allow/deny and `ip6tables`, malformed addresses, IPv6 in
 `config_tool.py`, backend selection and rejection of unknown values, age-based snapshot
-rotation. 24 checks in total, `All tests passed.` The mock `ip6tables` now keeps separate
+rotation. The v3.2.1 runner reported 27 baseline `OK` checks and `All tests passed.` The mock `ip6tables` now keeps separate
 state, so v4/v6 rules can no longer be mixed silently.
 
 ### Documentation
