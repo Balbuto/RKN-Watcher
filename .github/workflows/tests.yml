@@ -18,16 +18,15 @@ jobs:
 
       - name: Bash syntax check
         run: |
-          bash -n installer.sh
-          bash -n rkn-watcher.sh
-          bash -n tests/run_tests.sh
-          bash -n release.sh
+          for script in installer.sh rkn-watcher.sh lib/*.sh tests/run_tests.sh tests/audit_regressions.sh release.sh; do
+            bash -n "$script" || exit 1
+          done
 
       - name: ShellCheck
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq shellcheck
-          shellcheck -S warning --shell=bash installer.sh rkn-watcher.sh tests/run_tests.sh release.sh
+          shellcheck -S warning --shell=bash installer.sh rkn-watcher.sh lib/*.sh tests/run_tests.sh tests/audit_regressions.sh release.sh
 
       - name: Python syntax check
         run: |
@@ -40,10 +39,8 @@ jobs:
 
       - name: Run mock tests
         run: |
-          chmod +x tests/run_tests.sh
-          ./tests/run_tests.sh
+          bash tests/run_tests.sh
 
       - name: Verify checksum manifest
         run: |
-          chmod +x release.sh
-          ./release.sh --check
+          bash release.sh --check
