@@ -1,4 +1,4 @@
-# Migration to v3.2.1
+# Migration to v3.2.2
 
 ## At a glance
 
@@ -8,7 +8,23 @@
 | manual upgrade (file copy) | **copy the `lib/` directory** into `/opt/rkn-watcher/` |
 | IPv6 entries in JSON | they work now, no need to remove them |
 | new keys | `NETFILTER_BACKEND`, `SNAPSHOT_KEEP`, `SNAPSHOT_MAX_AGE_DAYS` — optional, defaults apply |
-| old configs | compatible as-is |
+| old configs | compatible as-is; there are no new keys |
+| `PORT_POLICY=strict` | v3.2.2 now blocks unlisted new inbound ports/protocols; verify `FILTER_PORTS`, SSH, and out-of-band access before upgrading |
+| snapshots | if `iptables-save`, `ip6tables-save`, or `ipset save` fails, apply/update stops and `LAST` stays unchanged |
+
+## What changed in v3.2.2
+
+- TSPUBLOCK/GOVIPS downloads follow HTTP redirects into a staging file; network errors,
+  empty responses, and sanity-gate rejections do not damage the last-good cache.
+- The sanity check runs **before** `ipset swap`; the counter and cache are promoted only
+  after the accepted list is successfully applied.
+- `PORT_POLICY=strict` sends every new inbound packet through the protection chain; only
+  TCP/UDP ports in `FILTER_PORTS` pass, while other ports and protocols are dropped.
+  `FILTER_PORTS="all"` has no port restriction. Verify the SSH/management port first.
+- Country GeoIP loads IPv4 and IPv6 ranges separately; IPv6 stage chains are declared and
+  removed by normal/emergency uninstall. An empty IPv6 country set is fail-closed.
+- Snapshots are staged; failures saving IPv4, IPv6, or ipset state do not publish a partial
+  snapshot or advance `LAST`. Normal apply/update stops.
 
 ## What changed in v3.2.1
 
@@ -29,12 +45,16 @@
 
 ## Recommended upgrade sequence
 
+If `PORT_POLICY="strict"` is already configured, verify before upgrading that
+`FILTER_PORTS` includes the SSH/management port and that console/out-of-band access is
+available. v3.2.2 fixes strict mode so it will block all new traffic to unlisted ports.
+
 ```bash
 cd RKN-Watcher
 git pull
 sha256sum -c SHA256SUMS
 sudo ./installer.sh install          # keep the existing configuration
-sudo rkn-watcher apply --dry-run     # inspect the new ruleset
+sudo rkn-watcher apply --dry-run     # safely preview GeoIP rules (list RST rules are omitted)
 sudo rkn-watcher doctor              # environment, backend, rule consistency
 sudo rkn-watcher apply
 sudo rkn-watcher status
@@ -62,6 +82,7 @@ sudo ipset list GEOIP_COUNTRIES_ALLOW | head -3
 # IPv6 (when ip6tables is installed)
 sudo ip6tables -L RKN_GEOIP_HOOK6 -v -n
 sudo ipset list GEOIP_ALLOW_IPS6 | head -3
+sudo ipset list GEOIP_COUNTRIES_ALLOW6 | head -3
 ```
 
 ## Migration to v3.2

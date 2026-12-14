@@ -99,7 +99,8 @@ Details are in `update.log`. Typical causes:
 - the source is unreachable — the old set keeps working, retry later;
 - `sanity check failed` — the list changed 2x or more; verify the source and, if the
   change is expected, run `sudo RKN_ALLOW_LIST_SHRINK=1 rkn-watcher update`;
-- `ipset restore failed` — check free space and `maxelem`, the old set is preserved.
+- `ipset restore failed` — check free space and `maxelem`, the old set is preserved;
+- during `install`/upgrade, if the safe re-apply after an update error also fails, the command returns non-zero — inspect `update.log` and the last complete snapshot; do not treat the operation as successful.
 
 ## "Invalid boolean value" and rules are not applied
 
@@ -169,7 +170,10 @@ curl -I https://raw.githubusercontent.com/
 sudo tail -n 100 /var/log/rkn-watcher/update.log
 ```
 
-On download failure the previous working `ipset` is preserved.
+Downloads follow redirects and write to a temporary file. On a network error, empty
+response, or sanity-gate rejection, the active `ipset`, counter, and last-good cache stay
+unchanged. To check the TSPU URL directly, use `curl -fL` and verify the status and a
+non-empty body; do not replace the cache manually with an unvalidated list.
 
 ## Country GeoIP does not apply the country list
 
@@ -179,11 +183,15 @@ sudo ipset list GEOIP_COUNTRIES_ALLOW | head -20
 sudo ipset list GEOIP_COUNTRIES_ALLOW6 | head -20
 ```
 
-If the set is empty:
+If the set is empty or `apply` reports a source error:
 
-- check access to `ipdeny.com`;
+- check access to `ipdeny.com`, including `/ipv6/ipaddresses/aggregated/` for IPv6;
 - check the country code (`FI`, `DE`, `JP` — ISO alpha-2, upper case);
 - read `/var/log/rkn-watcher/geoip.log` for the reason (`countries=…`).
+
+A valid but empty IPv6 country feed is fail-closed: new IPv6 packets to filtered ports
+will be dropped. On a remote server, verify `GEOIP_COUNTRIES_ALLOW6` and keep
+console/out-of-band access.
 
 ## Rules did not change after a config edit
 
@@ -205,6 +213,24 @@ If the timer is disabled:
 sudo systemctl enable --now rkn-watcher-update.timer
 ```
 
+## `PORT_POLICY=strict` blocked the management port
+
+In v3.2.2, `strict` routes every new inbound packet through the protection chain; only
+TCP/UDP ports in `FILTER_PORTS` pass. `FILTER_PORTS="all"` means there is no port
+restriction. Existing `ESTABLISHED,RELATED` sessions survive, but a new SSH connection
+to an unlisted port is dropped.
+
+From console/IPMI, inspect and correct the settings, then re-apply:
+
+```bash
+sudo grep -E '^(PORT_POLICY|FILTER_PORTS)=' /etc/rkn-watcher/settings.conf
+sudoedit /etc/rkn-watcher/settings.conf
+sudo rkn-watcher apply
+```
+
+Before enabling strict mode, include the SSH/management port in `FILTER_PORTS` and keep
+out-of-band access.
+
 ## GeoIP is enabled and access is cut too broadly
 
 Likely cause: `enabled=true`, `countries` populated, and your IP or country is not in
@@ -215,6 +241,22 @@ Fix:
 - temporarily allow your IP (`rkn-watcher allow-my-ip`);
 - or disable GeoIP;
 - then adjust the country list.
+
+## `apply`/`update` stopped because a snapshot failed
+
+Before changing rules, RKN Watcher saves IPv4, IPv6 (when available), and `ipset` state.
+On failure the operation stops, the staging directory is removed, and `LAST` remains on
+the last complete snapshot. Check the save commands as root and the selected backend:
+
+```bash
+sudo iptables-save >/dev/null
+sudo ip6tables-save >/dev/null   # if ip6tables is installed
+sudo ipset save >/dev/null
+sudo rkn-watcher doctor
+```
+
+Do not work around this by repeatedly applying rules by hand; check access to
+`/var/lib/rkn-watcher/snapshots/` and available disk space first.
 
 ## Snapshots take too much space
 

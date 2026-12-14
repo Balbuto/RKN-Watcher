@@ -98,7 +98,7 @@ sudo rkn-watcher status     # status
 sudo rkn-watcher doctor     # environment and rule diagnostics
 ```
 
-## Upgrading to v3.2.1
+## Upgrading to v3.2.2
 
 ```bash
 cd RKN-Watcher

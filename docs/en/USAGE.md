@@ -6,7 +6,7 @@
 sudo rkn-watcher install                 # install / update the code
 sudo rkn-watcher update                  # refresh TSPUBLOCK and GOVIPS and apply
 sudo rkn-watcher apply                   # re-apply rules from the current config
-sudo rkn-watcher apply --dry-run         # print the ruleset without applying
+sudo rkn-watcher apply --dry-run         # GeoIP preview only; no changes, list RST rules omitted
 sudo rkn-watcher status                  # state (--json for monitoring)
 sudo rkn-watcher doctor                  # environment and rule diagnostics
 sudo rkn-watcher metrics                 # Prometheus text format
@@ -36,7 +36,7 @@ marked as such in the output).
 | Flag | Command | Meaning |
 |---|---|---|
 | `--quiet` | `update` | minimal output, for systemd |
-| `--dry-run` | `apply` | print the `iptables-restore` payload only |
+| `--dry-run` | `apply` | print the GeoIP payload without changes; TSPUBLOCK/GOVIPS RST rules are omitted |
 | `--force` | `apply` | rebuild sets ignoring content signatures |
 | `--json` | `status` | machine-readable output |
 | `--yes` | `install` | non-interactive, keeps the current configuration |
@@ -82,8 +82,11 @@ sudo rkn-watcher apply
 
 ## Snapshots and rollback
 
-Before every `apply`/`update` the script stores `iptables-save`, `ip6tables-save` and
-`ipset save` in `/var/lib/rkn-watcher/snapshots/<timestamp>/`.
+Before every normal `apply`/`update` the script stores `iptables-save`, `ip6tables-save`
+(when IPv6 is available), and `ipset save` under
+`/var/lib/rkn-watcher/snapshots/<timestamp>/`. A snapshot is published only after all
+required saves succeed. If one fails, `apply`/`update` stops and `LAST` remains on the
+last complete snapshot. `apply --dry-run` does not create a snapshot.
 
 ```bash
 sudo rkn-watcher snapshot            # take a snapshot manually
@@ -156,11 +159,12 @@ Scheduled run — `rkn-watcher-update.timer`, daily at `03:00` with
 
 Data quality safeguards:
 
-- conditional GET (`curl -z`): unchanged sources are not re-downloaded;
-- set signatures: unchanged content does not rebuild the `ipset`;
-- sanity gate: a sharply shrinking or growing list is not applied;
-- a failed `ipset restore`/`swap` returns an error instead of a false success, the old
-  set keeps working.
+- downloads follow HTTP redirects into a temporary file and never truncate the last-good cache;
+- a `304` is accepted only with a non-empty cache; an empty `200` or network failure is an error;
+- the size sanity gate runs before `ipset swap`; a rejected candidate cannot replace the active set, counter, or cache;
+- counters and the last-good cache are promoted only after validation and a successful swap;
+- set signatures avoid rebuilding an unchanged `ipset`;
+- failed `ipset restore`/`swap` returns an error and preserves the previous active set.
 
 ## Metrics
 

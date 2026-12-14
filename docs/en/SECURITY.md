@@ -1,5 +1,21 @@
 # Security and limitations
 
+## Security fixes in v3.2.2
+
+- **redirects and last-good cache**: TSPUBLOCK/GOVIPS use `-L` and download to a staging
+  file; network errors, empty bodies, and a `304` without a non-empty cache cannot erase
+  the accepted copy;
+- **sanity before activation**: list size is checked before `ipset swap`; a rejected or
+  failed download cannot replace the active set, counter, or last-good cache;
+- **effective `PORT_POLICY=strict`**: an unconditional guard sees all new inbound traffic;
+  only TCP/UDP ports in `FILTER_PORTS` return, everything else is dropped. Verify SSH/
+  management access and keep out-of-band access;
+- **IPv6 GeoIP**: country CIDRs are fetched separately for IPv4/IPv6; stage chains are
+  declared before `ip6tables-restore`, status reports all stages, and uninstall removes the
+  IPv6 hook, chains, and sets;
+- **complete snapshots**: IPv4/IPv6 rules and ipset are saved into staging; failure of a
+  required save removes staging, leaves `LAST` unchanged, and stops apply/update.
+
 ## Security fixes in v3.2.1
 
 - **IPv6 for allow/deny lists**: addresses are split by family, IPv6 goes to
@@ -58,6 +74,9 @@
   (`ip6tables: нет (IPv6 не защищён)`);
 - **country GeoIP is CIDR filtering**, not a MaxMind database: it relies on published
   ipdeny country block lists;
+- **an IPv6 country feed can be empty** when a country has no published IPv6 prefixes;
+  with countries selected this is fail-closed and drops new IPv6 traffic on filtered ports.
+  Verify `GEOIP_COUNTRIES_ALLOW6` before applying;
 - **`PORT_POLICY=geoip_only` (default)** filters only `FILTER_PORTS`; "filter
   everything" scenarios require an explicit `PORT_POLICY=strict`;
 - **not recommended** on hosts where `iptables` is fully rewritten by another system
