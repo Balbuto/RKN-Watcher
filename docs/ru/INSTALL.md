@@ -99,7 +99,7 @@ sudo rkn-watcher status     # статус
 sudo rkn-watcher doctor     # диагностика окружения и правил
 ```
 
-## Обновление до v3.2.1
+## Обновление до v3.2.2
 
 ```bash
 cd RKN-Watcher

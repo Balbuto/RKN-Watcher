@@ -1,4 +1,4 @@
-# Переход на v3.2.1
+# Переход на v3.2.2
 
 ## Кратко
 
@@ -8,7 +8,23 @@
 | обновление вручную (копированием файлов) | **скопировать каталог `lib/`** в `/opt/rkn-watcher/` |
 | IPv6-записи в JSON | теперь работают, удалять их больше не нужно |
 | новые ключи | `NETFILTER_BACKEND`, `SNAPSHOT_KEEP`, `SNAPSHOT_MAX_AGE_DAYS` — можно не добавлять, есть дефолты |
-| старые конфиги | совместимы без изменений |
+| старые конфиги | совместимы без изменений; новых ключей нет |
+| `PORT_POLICY=strict` | v3.2.2 теперь реально закрывает новые неуказанные входящие порты/протоколы; до установки проверьте `FILTER_PORTS`, SSH и out-of-band доступ |
+| снапшоты | если `iptables-save`, `ip6tables-save` или `ipset save` завершается ошибкой, apply/update останавливается и `LAST` не меняется |
+
+## Что изменилось в v3.2.2
+
+- Загрузка TSPUBLOCK/GOVIPS следует HTTP-редиректам и идёт через staging-файл; сетевой
+  сбой, пустой ответ и отклонение sanity-гейтом не портят last-good cache.
+- Sanity-check выполняется **до** `ipset swap`; счётчик и кэш обновляются только после
+  успешного применения принятого набора.
+- `PORT_POLICY=strict` направляет в защитную цепь все новые входящие пакеты; пропускаются
+  только TCP/UDP-порты из `FILTER_PORTS`, остальное (включая другие протоколы) блокируется.
+  `FILTER_PORTS="all"` не ограничивает порты. Проверьте порт SSH/управления перед апдейтом.
+- Country GeoIP получает IPv4 и IPv6 диапазоны отдельно; IPv6 stage chains объявляются и
+  удаляются при штатном и аварийном uninstall. Пустой IPv6 набор стран работает fail-closed.
+- Снапшот строится во временном каталоге; ошибки сохранения IPv4, IPv6 или ipset не
+  публикуют частичный снимок и не продвигают `LAST`. Обычный apply/update прекращается.
 
 ## Что изменилось в v3.2.1
 
@@ -29,12 +45,16 @@
 
 ## Рекомендуемый порядок обновления
 
+Если уже настроен `PORT_POLICY="strict"`, перед обновлением проверьте, что `FILTER_PORTS`
+содержит порт SSH/управления и сохранён консольный/out-of-band доступ. v3.2.2 исправляет
+strict: правило начнёт блокировать весь новый трафик на неуказанных портах.
+
 ```bash
 cd RKN-Watcher
 git pull
 sha256sum -c SHA256SUMS
 sudo ./installer.sh install          # конфигурацию сохранить
-sudo rkn-watcher apply --dry-run     # посмотреть новый набор правил
+sudo rkn-watcher apply --dry-run     # безопасно проверить GeoIP preview (RST-правила списков не выводятся)
 sudo rkn-watcher doctor              # окружение, бэкенд, соответствие правил
 sudo rkn-watcher apply
 sudo rkn-watcher status
@@ -62,6 +82,7 @@ sudo ipset list GEOIP_COUNTRIES_ALLOW | head -3
 # IPv6 (если установлен ip6tables)
 sudo ip6tables -L RKN_GEOIP_HOOK6 -v -n
 sudo ipset list GEOIP_ALLOW_IPS6 | head -3
+sudo ipset list GEOIP_COUNTRIES_ALLOW6 | head -3
 ```
 
 ## Переход на v3.2

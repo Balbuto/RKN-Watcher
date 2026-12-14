@@ -6,7 +6,7 @@
 sudo rkn-watcher install                 # установка / обновление кода
 sudo rkn-watcher update                  # обновить TSPUBLOCK и GOVIPS и применить
 sudo rkn-watcher apply                   # пере-применить правила из текущей конфигурации
-sudo rkn-watcher apply --dry-run         # показать правила без применения
+sudo rkn-watcher apply --dry-run         # GeoIP preview без изменений (RST-правила списков не выводятся)
 sudo rkn-watcher status                  # состояние (--json для мониторинга)
 sudo rkn-watcher doctor                  # диагностика окружения и правил
 sudo rkn-watcher metrics                 # метрики в формате Prometheus
@@ -36,7 +36,7 @@ sudo ./installer.sh nft      # проверка nftables: пакет, nft, rules
 | Флаг | Где | Смысл |
 |---|---|---|
 | `--quiet` | `update` | минимум вывода, для systemd |
-| `--dry-run` | `apply` | распечатать payload `iptables-restore` без применения |
+| `--dry-run` | `apply` | показать GeoIP payload без изменений; RST-правила TSPUBLOCK/GOVIPS не выводятся |
 | `--force` | `apply` | пересобрать наборы, игнорируя сигнатуры содержимого |
 | `--json` | `status` | машинный вывод |
 | `--yes` | `install` | неинтерактивный режим, сохраняет текущую конфигурацию |
@@ -82,8 +82,11 @@ sudo rkn-watcher apply
 
 ## Снапшоты и откат
 
-Перед каждым `apply`/`update` сохраняются `iptables-save`, `ip6tables-save` и
-`ipset save` в `/var/lib/rkn-watcher/snapshots/<timestamp>/`.
+Перед каждым обычным `apply`/`update` сохраняются `iptables-save`, `ip6tables-save`
+(если доступен IPv6) и `ipset save` в `/var/lib/rkn-watcher/snapshots/<timestamp>/`.
+Снимок публикуется из staging только после успешного сохранения; при ошибке `apply` или
+`update` останавливается, а `LAST` остаётся на последнем полном снимке. `apply --dry-run`
+снимок не создаёт.
 
 ```bash
 sudo rkn-watcher snapshot            # создать снапшот вручную
@@ -157,10 +160,12 @@ sudo rkn-watcher update
 
 Защита от плохих данных:
 
-- условный GET (`curl -z`): неизменившийся источник не перекачивается;
+- загрузка следует HTTP-редиректам, пишет во временный файл и не обнуляет last-good cache;
+- `304` используется только при наличии непустого кэша; пустой `200` и сетевой сбой — ошибка;
+- sanity-гейт размера выполняется до `ipset swap`; отклонённый список не заменяет активный набор, счётчик или кэш;
+- счётчики и last-good cache обновляются только после принятой проверки и успешного swap;
 - сигнатуры наборов: при неизменном содержимом `ipset` не пересобирается;
-- sanity-гейт: резкое уменьшение/рост списка не применяется;
-- сбой `ipset restore`/`swap` возвращает ошибку, а не «успех», старый набор сохраняется.
+- сбой `ipset restore`/`swap` возвращает ошибку и сохраняет прежний активный набор.
 
 ## Метрики
 

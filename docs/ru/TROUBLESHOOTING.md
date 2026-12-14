@@ -98,7 +98,8 @@ python3 -c 'import ipaddress,sys; ipaddress.ip_network(sys.argv[1], strict=False
 - источник недоступен — старый набор продолжает работать, повторите позже;
 - `sanity check failed` — список изменился в 2+ раза; проверьте источник,
   при ожидаемом изменении `sudo RKN_ALLOW_LIST_SHRINK=1 rkn-watcher update`;
-- `ipset restore failed` — проверьте свободное место и `maxelem`, старый набор сохранён.
+- `ipset restore failed` — проверьте свободное место и `maxelem`, старый набор сохранён;
+- при `install`/upgrade, если безопасное повторное применение после ошибки update тоже не удалось, команда вернёт ненулевой код — проверьте `update.log` и последний полный snapshot, не считайте операцию успешной.
 
 ## Правила не применились: «Некорректное boolean-значение»
 
@@ -171,7 +172,10 @@ curl -I https://raw.githubusercontent.com/
 sudo tail -n 100 /var/log/rkn-watcher/update.log
 ```
 
-При ошибке загрузки старый рабочий `ipset` сохраняется.
+Загрузчик следует редиректам и пишет ответ во временный файл. При сетевой ошибке,
+пустом ответе или отклонении sanity-гейтом активный `ipset`, счётчик и last-good cache
+остаются прежними. Для прямой проверки TSPU URL используйте `curl -fL` и проверьте
+код/непустое тело; не заменяйте кэш вручную непроверенным списком.
 
 ## Country GeoIP не применяет список стран
 
@@ -181,11 +185,15 @@ sudo ipset list GEOIP_COUNTRIES_ALLOW | head -20
 sudo ipset list GEOIP_COUNTRIES_ALLOW6 | head -20
 ```
 
-Если набор пуст:
+Если набор пуст или команда apply сообщает об ошибке источника:
 
-- проверьте доступ к `ipdeny.com`;
+- проверьте доступ к `ipdeny.com` и каталог `/ipv6/ipaddresses/aggregated/` для IPv6;
 - проверьте код страны (`FI`, `DE`, `JP` — ISO alpha-2, верхний регистр);
 - посмотрите `/var/log/rkn-watcher/geoip.log` — там причина (`countries=…`).
+
+Пустой, но успешно полученный IPv6 country-feed означает fail-closed: новые IPv6-пакеты
+к фильтруемым портам будут блокироваться. Для удалённого сервера сначала проверьте
+`GEOIP_COUNTRIES_ALLOW6` и наличие консольного/out-of-band доступа.
 
 ## После изменения конфига правила не обновились
 
@@ -207,6 +215,24 @@ systemctl list-timers | grep rkn-watcher
 sudo systemctl enable --now rkn-watcher-update.timer
 ```
 
+## `PORT_POLICY=strict` закрыл порт управления
+
+В v3.2.2 `strict` направляет все новые входящие пакеты в защитную цепь; проходят
+только TCP/UDP-порты из `FILTER_PORTS`. При `FILTER_PORTS="all"` ограничений по портам
+нет. Уже установленные `ESTABLISHED,RELATED` сессии сохраняются, но новые SSH-сессии
+на неуказанный порт будут заблокированы.
+
+Из консоли/IPMI проверьте и исправьте настройки, затем пере-примените правила:
+
+```bash
+sudo grep -E '^(PORT_POLICY|FILTER_PORTS)=' /etc/rkn-watcher/settings.conf
+sudoedit /etc/rkn-watcher/settings.conf
+sudo rkn-watcher apply
+```
+
+До включения `strict` обязательно внесите SSH/management-порт в `FILTER_PORTS` и
+сохраните out-of-band доступ.
+
 ## Включён GeoIP и доступ пропал слишком широко
 
 Вероятная причина: `enabled=true`, заполнены `countries`, ваш IP или страна не попали
@@ -217,6 +243,22 @@ sudo systemctl enable --now rkn-watcher-update.timer
 - временно добавить свой IP в allow (`rkn-watcher allow-my-ip`);
 - либо отключить GeoIP;
 - затем скорректировать список стран.
+
+## `apply`/`update` остановился: не удалось создать снапшот
+
+Перед изменением правил RKN Watcher сохраняет IPv4, IPv6 (если доступен) и `ipset`.
+При ошибке операция останавливается, временный каталог удаляется, `LAST` остаётся на
+последнем полном снимке. Проверьте команды сохранения от root и активный бэкенд:
+
+```bash
+sudo iptables-save >/dev/null
+sudo ip6tables-save >/dev/null   # если установлен ip6tables
+sudo ipset save >/dev/null
+sudo rkn-watcher doctor
+```
+
+Не обходите эту проверку повторными ручными командами, пока не выясните причину; проверьте
+доступность каталога `/var/lib/rkn-watcher/snapshots/` и свободное место.
 
 ## Снапшоты занимают много места
 

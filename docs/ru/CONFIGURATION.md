@@ -8,7 +8,7 @@
 /etc/rkn-watcher/settings.conf
 ```
 
-Версия в репозитории: `3.2.1`. Полный список ключей с дефолтами:
+Версия в репозитории: `3.2.2`. Полный список ключей с дефолтами:
 
 ```ini
 ENABLE_TSPUBLOCK="y"
@@ -32,8 +32,10 @@ Boolean-ключи (`LOG_RST`, `AUTO_UPDATE`, `ENABLE_TSPUBLOCK`, `ENABLE_GOVIPS
 
 ### `FILTER_PORTS`
 
-Область действия GeoIP: на какие TCP-порты распространяется фильтр по странам.
-Deny/allow-правила (`blacklist.json`/`whitelist.json`) от этого ключа **не зависят**.
+Область действия GeoIP: на какие TCP- и UDP-порты распространяется фильтр по странам.
+Deny IP/порты из `blacklist.json` применяются независимо от этого ключа; allow-записи
+`whitelist.json` работают в GeoIP-стадии для выбранных портов и не открывают порты,
+запрещённые `PORT_POLICY=strict`.
 
 ```ini
 FILTER_PORTS="all"
@@ -48,8 +50,12 @@ PORT_POLICY="geoip_only"   # по умолчанию: GeoIP фильтрует F
 PORT_POLICY="strict"       # открыты только порты из FILTER_PORTS, всё остальное закрывается
 ```
 
-`strict` — режим белого списка портов: `-p tcp --dport <port> RETURN` для каждого
-порта из `FILTER_PORTS` (TCP и UDP), затем `DROP`.
+`strict` — режим белого списка портов: каждый новый пакет попадает в `RKN_PROTECT`;
+цепочка возвращает TCP/UDP-пакеты на порты из `FILTER_PORTS`, затем блокирует всё
+остальное, включая новые подключения к другим протоколам. Loopback и
+`ESTABLISHED,RELATED` возвращаются раньше. При `FILTER_PORTS="all"` портового
+ограничения нет. Перед включением проверьте SSH/порт управления и сохраните консольный
+или out-of-band доступ.
 
 Если GeoIP включён при `FILTER_PORTS="all"`, `apply` выдаёт предупреждение о риске
 потери доступа: фильтр по стране применится ко всем портам, спасут только уже
@@ -82,9 +88,12 @@ SNAPSHOT_KEEP="10"           # столько последних снапшот�
 SNAPSHOT_MAX_AGE_DAYS="30"   # всё старше 30 дней удаляется
 ```
 
-Снапшот создаётся перед каждым `apply`/`update` и вручную командой `snapshot`
-(`iptables-save`, `ip6tables-save`, `ipset save`) в
-`/var/lib/rkn-watcher/snapshots/<timestamp>/`. Список — `rkn-watcher snapshots`.
+Перед каждым обычным `apply`/`update` и вручную командой `snapshot` сохраняются
+`iptables-save`, `ip6tables-save` (если доступен IPv6) и `ipset save` в
+`/var/lib/rkn-watcher/snapshots/<timestamp>/`. Запись идёт через скрытый staging-каталог:
+если любая обязательная save-команда завершается ошибкой, staging удаляется, `LAST`
+не меняется, а `apply`/`update` останавливается. `apply --dry-run` снимок не создаёт.
+Список — `rkn-watcher snapshots`.
 
 ### `LOG_RST`
 
@@ -133,7 +142,7 @@ sudo journalctl -k | grep -E 'TSPUBLOCK|GOVIPS'
 - `enabled` — включён ли GeoIP (JSON-boolean);
 - `countries` — коды разрешённых стран (ISO-3166 alpha-2, верхний регистр);
 - `ips` — разрешённые адреса/CIDR: **IPv4 и IPv6**;
-- `ports` — разрешённые TCP-порты.
+- `ports` — разрешённые TCP- и UDP-порты.
 
 `enabled` должен быть JSON-boolean: `true` или `false`. Для совместимости helper
 читает и распространённые legacy-значения (`"true"`, `"false"`, `1`, `0`), но всегда
@@ -159,7 +168,7 @@ IPv6 → `GEOIP_ALLOW_IPS6` (`family inet6`). Некорректная запи�
 Поля:
 
 - `ips` — запрещённые адреса/CIDR (IPv4 и IPv6 → `GEOIP_DENY_IPS`, `GEOIP_DENY_IPS6`);
-- `ports` — запрещённые TCP-порты.
+- `ports` — запрещённые TCP- и UDP-порты.
 
 ## Порядок применения правил
 
@@ -173,19 +182,20 @@ IPv4: `INPUT → RKN_GEOIP_HOOK` (комментарий `rkn-watcher-geoip-hook
    (в том числе ваша SSH-сессия) не рвутся при применении правил;
 3. `RKN_DENY` — **не зависит от `FILTER_PORTS`**:
    1. deny IP/CIDR → `DROP`
-   2. deny ports → `DROP`
-4. `GEOIP_DROP` — только для портов из `FILTER_PORTS` (при `geoip_only`):
+   2. deny TCP/UDP-порты → `DROP`
+4. `GEOIP_DROP` — только для TCP/UDP-портов из `FILTER_PORTS` (при `geoip_only`):
    1. allow IP/CIDR → `RETURN`
    2. allow ports → `RETURN`
    3. allow countries → `RETURN`
    4. всё остальное → `DROP`
-5. `RKN_PROTECT` — только при `PORT_POLICY=strict`: всё, что не входит
-   в `FILTER_PORTS` → `DROP`.
+5. `RKN_PROTECT` — только при `PORT_POLICY=strict`: все новые пакеты доходят до цепочки;
+   TCP/UDP-порты из `FILTER_PORTS` возвращаются, остальное → `DROP`.
 
 Если список стран пуст, country-based drop не применяется и стадия завершится `RETURN`.
 
-Вся цепочка собирается в один `iptables-restore`-файл и применяется атомарно:
-`apply --dry-run` распечатает ровно тот набор правил, который будет применён.
+GeoIP-цепочки собираются в один `iptables-restore`-файл и применяются атомарно.
+`apply --dry-run` безопасно печатает GeoIP payload и не меняет firewall, ipset или snapshots;
+RST-правила TSPUBLOCK/GOVIPS в этом preview не выводятся.
 
 ## IPv6
 
@@ -201,6 +211,12 @@ IPv4: `INPUT → RKN_GEOIP_HOOK` (комментарий `rkn-watcher-geoip-hook
 deny, allow, страны, strict-политика на портах). Хук создаётся, если есть хотя бы одна
 IPv6-стадия: allow/deny-список, страновой фильтр или `PORT_POLICY=strict`.
 
+Country CIDR для IPv6 скачиваются отдельно из ipdeny (`/ipv6/ipaddresses/aggregated/`)
+и хранятся в `GEOIP_COUNTRIES_ALLOW6`. Если у выбранной страны нет IPv6-префиксов,
+набор может быть пустым; country-стадия работает fail-closed и блокирует новый IPv6-трафик
+на фильтруемых портах. Проверьте доступ и данные до применения; без кэша ошибка IPv6-
+источника останавливает `apply`, не заменяя текущие правила.
+
 Если `ip6tables` в системе нет, IPv6-часть пропускается с предупреждением, IPv4
 продолжает работать. Проверка: `sudo rkn-watcher doctor` и
 `sudo ip6tables -L RKN_GEOIP_HOOK6 -v -n`.
@@ -212,17 +228,18 @@ IPv6-стадия: allow/deny-список, страновой фильтр ил
 /var/lib/rkn-watcher/state/gov_count.txt
 /var/lib/rkn-watcher/state/sig.*            # сигнатуры наборов (в т.ч. *.ips6, *.countries)
 /var/lib/rkn-watcher/snapshots/<stamp>/     # iptables-save + ip6tables-save + ipset save
-/var/lib/rkn-watcher/cache/lists/           # кэш скачанных списков (условный GET по -z)
+/var/lib/rkn-watcher/cache/lists/           # last-good cache; кандидат публикуется после sanity/ipset swap
 /var/lib/rkn-watcher/cache/countries/       # кэш country-зон ipdeny
 /var/lib/rkn-watcher/backups/               # бэкапы /etc/rkn-watcher перед обновлением кода
 ```
 
 ## Sanity-проверка списков
 
-Перед применением нового набора проверяется, что он не «схлопнулся» и не вырос
-аномально: если новых записей меньше 50% или больше 500% от предыдущего значения,
-обновление **не применяется** (старый набор продолжает работать), в `update.log`
-пишется причина. Осознанный обход:
+Перед заменой активного ipset проверяется, что новый список не «схлопнулся» и не вырос
+аномально: если записей меньше 50% или больше 500% от предыдущего принятого значения,
+кандидат отклоняется, а активный набор, счётчик и last-good cache остаются прежними;
+причина пишется в `update.log`. Переменная ниже обходит оба пороговых ограничения —
+используйте её только после проверки источника:
 
 ```bash
 sudo RKN_ALLOW_LIST_SHRINK=1 rkn-watcher update
