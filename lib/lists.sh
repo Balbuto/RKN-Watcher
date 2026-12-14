@@ -102,31 +102,46 @@ replace_ipset_from_file() {
 }
 
 fetch_url() {
-    local url=$1 out=$2
-    local hint=""
-    # Условный GET: если источник не изменился, curl вернёт 304 и файл не тронется.
-    if [[ -f "$out" ]]; then
-        hint=$(mktemp)
-        curl -fsS -w '%{http_code}' -z "$out" --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 \
-            -o "$out.new" "$url" > "$hint" 2>/dev/null || {
-            local code
-            code=$(cat "$hint" 2>/dev/null || echo 000)
-            rm -f "$hint" "$out.new"
-            if [[ "$code" == "304" ]]; then
-                return 0
-            fi
-            printf 'HTTP %s' "$code" >> "${out}.err"
-            return 1
-        }
-        rm -f "$hint"
-        if [[ -s "$out.new" ]]; then
-            mv "$out.new" "$out"
-        else
-            rm -f "$out.new"
+    local url=$1 cache=$2 staged=$3 code rc=0
+    local -a curl_args=(
+        -fsSL -w '%{http_code}'
+        --connect-timeout 10 --max-time 60
+        --retry 3 --retry-delay 2
+    )
+    # Keep the previously accepted cache intact while the caller validates the
+    # downloaded list and swaps the active ipset. A 304 is useful only with a
+    # non-empty cache; materialize that cache into the staging file for validation.
+    [[ -s "$cache" ]] && curl_args+=(-z "$cache")
+    curl_args+=(-o "$staged" "$url")
+    code=$(curl "${curl_args[@]}" 2>/dev/null) || rc=$?
+
+    if [[ "$code" == "304" && -s "$cache" ]]; then
+        if cp -- "$cache" "$staged"; then
+            rm -f -- "${cache}.err"
+            return 0
         fi
+        code="304 (cache copy failed)"
+    elif (( rc == 0 )) && [[ "$code" =~ ^2[0-9]{2}$ && -s "$staged" ]]; then
+        rm -f -- "${cache}.err"
         return 0
+    elif (( rc == 0 )); then
+        code="${code:-000} (empty or unsuccessful response)"
+    else
+        code=${code:-000}
     fi
-    curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 "$url" -o "$out"
+
+    rm -f -- "$staged"
+    printf 'HTTP %s\n' "$code" > "${cache}.err"
+    return 1
+}
+
+write_list_count() {
+    local path=$1 count=$2 tmp
+    tmp=$(mktemp "${path}.new.XXXXXX") || return 1
+    if ! printf '%s\n' "$count" > "$tmp" || ! mv -f -- "$tmp" "$path"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
 }
 
 # Защита от «схлопывания» источника: слишком маленький или подозрительно
@@ -159,93 +174,119 @@ list_is_sane() {
 }
 
 update_tspublock_list() {
-    local raw v4 count6 sanity
+    local raw staged v4 count count6 sanity
     raw="$LIST_CACHE_DIR/tspu.raw"
-    v4=$(mktemp)
     ensure_dirs
-    : > "$raw"
+    staged=$(mktemp "${raw}.new.XXXXXX") || {
+        error "Не удалось подготовить временный файл TSPUBLOCK"
+        return 1
+    }
+    v4=$(mktemp) || { rm -f -- "$staged"; return 1; }
 
-    if ! fetch_url "$TSPU_URL" "$raw"; then
+    if ! fetch_url "$TSPU_URL" "$raw" "$staged"; then
         local err=""
         [[ -f "${raw}.err" ]] && err=$(cat "${raw}.err") && rm -f "${raw}.err"
-        rm -f "$v4"
+        rm -f -- "$v4" "$staged"
         log_update "ERROR downloading TSPUBLOCK: ${err:-curl failure}"
         error "Не удалось скачать TSPUBLOCK ${err:+($err)}"
         return 1
     fi
-    if [[ ! -s "$raw" ]]; then
-        rm -f "$v4"
+    if [[ ! -s "$staged" ]]; then
+        rm -f -- "$v4" "$staged"
         log_update "ERROR: downloaded TSPUBLOCK is empty"
         return 1
     fi
 
-    sanitize_tspu_file "$raw" "$v4"
-    if ! count=$(replace_ipset_from_file TSPUIPS hash:net 2000000 "$v4"); then
-        rm -f "$v4" "${v4}.v6"
-        return 1
-    fi
-
+    sanitize_tspu_file "$staged" "$v4"
+    count=$(awk 'END {print NR + 0}' "$v4")
     sanity=$(list_is_sane TSPUIPS "$count" "$STATE_DIR/tspu_count.txt") || {
         log_update "ERROR: TSPUBLOCK sanity check failed ($sanity): new=$count old=$(cat "$STATE_DIR/tspu_count.txt" 2>/dev/null || echo 0)"
         error "TSPUBLOCK: список изменился подозрительно (новых записей $count). Старый набор сохранён."
         error "Если изменение ожидаемое, повторите с RKN_ALLOW_LIST_SHRINK=1"
-        rm -f "$v4" "${v4}.v6"
+        rm -f -- "$v4" "${v4}.v6" "$staged"
         return 1
     }
+    if ! count=$(replace_ipset_from_file TSPUIPS hash:net 2000000 "$v4"); then
+        rm -f -- "$v4" "${v4}.v6" "$staged"
+        return 1
+    fi
+    if ! write_list_count "$STATE_DIR/tspu_count.txt" "$count"; then
+        log_update "ERROR: TSPUBLOCK updated but entry count could not be saved"
+        error "TSPUBLOCK применён, но не удалось сохранить счётчик"
+        rm -f -- "$v4" "${v4}.v6" "$staged"
+        return 1
+    fi
+    if ! mv -f -- "$staged" "$raw"; then
+        warn "TSPUBLOCK применён, но не удалось обновить last-good cache"
+        log_update "WARNING: TSPUBLOCK applied but last-good cache could not be published"
+        rm -f -- "$staged"
+    fi
 
     count6=0
     if [[ -s "${v4}.v6" ]] && has_ip6tables; then
         count6=$(replace_ipset_from_file TSPUIPS6 hash:net 2000000 "${v4}.v6" inet6 || echo 0)
     fi
-    rm -f "$v4" "${v4}.v6"
+    rm -f -- "$v4" "${v4}.v6"
 
-    printf '%s\n' "$count" > "$STATE_DIR/tspu_count.txt"
     log_update "TSPUBLOCK updated: $count entries (IPv6: $count6)"
     printf '%s\n' "$count"
     return 0
 }
 
 update_govips_list() {
-    local raw v4 count count6 sanity
+    local raw staged v4 count count6 sanity
     raw="$LIST_CACHE_DIR/gov.raw"
-    v4=$(mktemp)
     ensure_dirs
-    : > "$raw"
+    staged=$(mktemp "${raw}.new.XXXXXX") || {
+        error "Не удалось подготовить временный файл GOVIPS"
+        return 1
+    }
+    v4=$(mktemp) || { rm -f -- "$staged"; return 1; }
 
-    if ! fetch_url "$GOV_URL" "$raw"; then
+    if ! fetch_url "$GOV_URL" "$raw" "$staged"; then
         local err=""
         [[ -f "${raw}.err" ]] && err=$(cat "${raw}.err") && rm -f "${raw}.err"
-        rm -f "$v4"
+        rm -f -- "$v4" "$staged"
         log_update "ERROR downloading GOVIPS: ${err:-curl failure}"
         error "Не удалось скачать GOVIPS ${err:+($err)}"
         return 1
     fi
-    if [[ ! -s "$raw" ]]; then
-        rm -f "$v4"
+    if [[ ! -s "$staged" ]]; then
+        rm -f -- "$v4" "$staged"
         log_update "ERROR: downloaded GOVIPS is empty"
         return 1
     fi
 
-    sanitize_gov_file "$raw" "$v4"
-    if ! count=$(replace_ipset_from_file GOVIPS hash:net 2000000 "$v4"); then
-        rm -f "$v4" "${v4}.v6"
-        return 1
-    fi
-
+    sanitize_gov_file "$staged" "$v4"
+    count=$(awk 'END {print NR + 0}' "$v4")
     sanity=$(list_is_sane GOVIPS "$count" "$STATE_DIR/gov_count.txt") || {
         log_update "ERROR: GOVIPS sanity check failed ($sanity): new=$count old=$(cat "$STATE_DIR/gov_count.txt" 2>/dev/null || echo 0)"
         error "GOVIPS: список изменился подозрительно (новых записей $count). Старый набор сохранён."
-        rm -f "$v4" "${v4}.v6"
+        rm -f -- "$v4" "${v4}.v6" "$staged"
         return 1
     }
+    if ! count=$(replace_ipset_from_file GOVIPS hash:net 2000000 "$v4"); then
+        rm -f -- "$v4" "${v4}.v6" "$staged"
+        return 1
+    fi
+    if ! write_list_count "$STATE_DIR/gov_count.txt" "$count"; then
+        log_update "ERROR: GOVIPS updated but entry count could not be saved"
+        error "GOVIPS применён, но не удалось сохранить счётчик"
+        rm -f -- "$v4" "${v4}.v6" "$staged"
+        return 1
+    fi
+    if ! mv -f -- "$staged" "$raw"; then
+        warn "GOVIPS применён, но не удалось обновить last-good cache"
+        log_update "WARNING: GOVIPS applied but last-good cache could not be published"
+        rm -f -- "$staged"
+    fi
 
     count6=0
     if [[ -s "${v4}.v6" ]] && has_ip6tables; then
         count6=$(replace_ipset_from_file GOVIPS6 hash:net 2000000 "${v4}.v6" inet6 || echo 0)
     fi
-    rm -f "$v4" "${v4}.v6"
+    rm -f -- "$v4" "${v4}.v6"
 
-    printf '%s\n' "$count" > "$STATE_DIR/gov_count.txt"
     log_update "GOVIPS updated: $count entries (IPv6: $count6)"
     printf '%s\n' "$count"
     return 0
@@ -287,7 +328,24 @@ _update_lists_parallel() {
 
 
 _apply_all() {
-    local opts=("$@")
+    local opts=("$@") arg dry_run=n
+    for arg in "${opts[@]}"; do
+        [[ "$arg" == "--dry-run" ]] && dry_run=y
+    done
+    if [[ "$dry_run" != "y" ]] && ! snapshot_state >/dev/null; then
+        error "Применение отменено: не удалось создать полный снапшот текущих правил"
+        return 1
+    fi
+    if [[ "$dry_run" == "y" ]]; then
+        printf '# Dry-run: firewall, ipset, and snapshots are not modified.\n'
+        printf '# The preview below covers GeoIP iptables-restore rules; TSPUBLOCK/GOVIPS RST rules are omitted.\n'
+        if ((${#opts[@]})); then
+            "$GEOIP_APPLY_SCRIPT" apply "${opts[@]}"
+        else
+            "$GEOIP_APPLY_SCRIPT" apply --dry-run
+        fi
+        return $?
+    fi
     restore_ipset_state
     setup_tspublock_rules || return 1
     setup_govips_rules || return 1
@@ -301,12 +359,17 @@ _apply_all() {
 }
 
 apply_all() {
-    snapshot_state >/dev/null 2>&1 || true
     with_lock "$UPDATE_LOCK_FILE" _apply_all "$@"
 }
 
 _update_all() {
     local rc=0
+    if ! snapshot_state >/dev/null; then
+        log_update "ERROR: update aborted because the current firewall snapshot could not be completed"
+        error "Обновление отменено: не удалось создать полный снапшот текущих правил"
+        notify_failure "snapshot"
+        return 1
+    fi
     log_update "=== update started ==="
     if ! _update_lists_parallel; then
         rc=1
@@ -327,6 +390,5 @@ _update_all() {
 }
 
 update_all() {
-    snapshot_state >/dev/null 2>&1 || true
     with_lock "$UPDATE_LOCK_FILE" _update_all
 }

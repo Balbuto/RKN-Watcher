@@ -105,7 +105,7 @@ main() {
             unblock_ip "$(printf '%s' "${*:2}" | awk '{print $1}')"
             ;;
         snapshot)
-            snapshot_state
+            with_lock "$UPDATE_LOCK_FILE" snapshot_state
             ;;
         snapshots|snapshot-list)
             snapshot_list

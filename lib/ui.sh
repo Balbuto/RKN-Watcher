@@ -672,7 +672,7 @@ settings_menu() {
             3) toggle_auto_update ;;
             4) reapply_rules ;;
             5) set_port_policy_interactive ;;
-            6) snapshot_state && success "Снапшот создан"; sleep 1 ;;
+            6) with_lock "$UPDATE_LOCK_FILE" snapshot_state && success "Снапшот создан"; sleep 1 ;;
             7) rollback_state; sleep 2 ;;
             8) cmd_doctor; read -r -p "Enter..." _ || true ;;
             9) snapshot_list; read -r -p "Enter..." _ || true ;;
