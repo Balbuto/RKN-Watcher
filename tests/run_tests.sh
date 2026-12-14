@@ -208,12 +208,15 @@ import os, sys
 args = sys.argv[1:]
 out = None
 url = None
+write_http_code = False
 i = 0
-opts_with_value = {'-o', '--output', '--connect-timeout', '--max-time', '--retry', '--retry-delay'}
+opts_with_value = {'-o', '--output', '-w', '--write-out', '-z', '--time-cond', '--connect-timeout', '--max-time', '--retry', '--retry-delay'}
 while i < len(args):
     if args[i] in opts_with_value:
         if args[i] in {'-o', '--output'}:
             out = args[i + 1]
+        elif args[i] in {'-w', '--write-out'} and args[i + 1] == '%{http_code}':
+            write_http_code = True
         i += 2
     elif args[i].startswith('-'):
         i += 1
@@ -230,6 +233,8 @@ elif url and 'blacklist-v4.ipset' in url:
 if out:
     with open(out, 'w') as f:
         f.write(content)
+if write_http_code:
+    sys.stdout.write('200')
 sys.exit(0)
 PY
     chmod +x "$1"
@@ -437,6 +442,7 @@ run_bash_logic_tests() {
     BLACKLIST_FILE="$CONFIG_DIR/blacklist.json"
     IPSET_STATE_FILE="$STATE_DIR/ipset.conf"
     UPDATE_LOCK_FILE="$LOCK_DIR/update.lock"
+    SNAPSHOT_LOCK_FILE="$LOCK_DIR/snapshot.lock"
     SETTINGS_LOCK_FILE="$LOCK_DIR/settings.lock"
     UPDATE_LOG="$LOG_DIR/update.log"
     ACTION_LOG="$LOG_DIR/actions.log"
@@ -1023,6 +1029,7 @@ main() {
     run_installer_nft_tests
     run_config_tool_tests
     run_geoip_tests
+    bash "$REPO_ROOT/tests/audit_regressions.sh"
     echo
     echo 'All tests passed.'
 }
